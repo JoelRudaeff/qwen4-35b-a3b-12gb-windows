@@ -1,0 +1,10 @@
+# generated per machine / large / private
+qwen4-llama-config.json
+*.log
+llama.cpp/
+downloads/
+backup/
+prompt-cache/
+*.gguf
+*.zip
+*.bak*
