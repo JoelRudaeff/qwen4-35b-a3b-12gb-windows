@@ -4,6 +4,7 @@
     service (127.0.0.1). The model engine keeps running; Stop-Qwen4.cmd stops that and frees the GPU.
     OpenCode windows you opened yourself in a terminal are not killed, only listed.
 #>
+param([switch]$NoEngineHint)
 $ErrorActionPreference = 'Stop'
 $oc = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') -Recurse -Filter 'opencode.exe' -ErrorAction SilentlyContinue |
     Where-Object { $_.FullName -match 'Anomaly\.OpenCode_' } | Select-Object -First 1 -ExpandProperty FullName
@@ -29,5 +30,5 @@ $left = @(Get-Process -Name 'opencode' -ErrorAction SilentlyContinue | Where-Obj
 if ($left.Count -gt 0) {
     Write-Host ('{0} other OpenCode window(s) still open (pid {1}); close them yourself if you want.' -f $left.Count, (($left | ForEach-Object { $_.Id }) -join ', ')) -ForegroundColor Yellow
 }
-Write-Host 'The Qwen4 engine is still running; Stop-Qwen4.cmd stops it and frees the GPU.'
+if (-not $NoEngineHint) { Write-Host 'The Qwen4 engine is still running; Stop-Qwen4.cmd stops it and frees the GPU.' }
 exit 0

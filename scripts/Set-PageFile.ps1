@@ -22,7 +22,8 @@ if (-not $admin) {
     catch { Write-Host 'Administrator permission was not given; nothing was changed.' -ForegroundColor Yellow; exit 1 }
 }
 
-$logFile = Join-Path $PSScriptRoot 'Set-PageFile.log'
+$logDir = if ((Split-Path -Leaf $PSScriptRoot) -ieq 'scripts') { Split-Path -Parent $PSScriptRoot } else { $PSScriptRoot }
+$logFile = Join-Path $logDir 'Set-PageFile.log'
 try { Start-Transcript -Path $logFile -Force | Out-Null } catch { }
 
 function Show-State {

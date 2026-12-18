@@ -34,6 +34,9 @@ Not changed for M2: the tools still run directly on Windows, with the user's rig
 recommendation for untrusted input (prompt injection). `/slots` stays on: with the API key and
 the localhost-only CORS it is no longer readable from other sites or by unauthenticated programs.
 
+Since the audit, every script except `Start-All.cmd` and `Close-All.cmd` has moved to `scripts\`.
+The file names below are unchanged.
+
 Line numbers refer to the scripts as audited, before the fixes. The fixes added about 40 lines to
 `Qwen4-Llama.ps1`, so later lines have moved down; the function names still match.
 
@@ -231,7 +234,15 @@ them".
   `opencode` windows the user opened in a terminal are only listed. It does not stop the model
   engine. It passed the parser check but was not run, so as not to close the OpenCode session in
   use. Nit: it builds its `cmd.exe /c` lines the same way as Open-Agent (N4).
-- **Parsing.** All six `.ps1` files parse without errors in PowerShell 5.1 and are ASCII-only.
+- **Start-All / Close-All** (added after the audit). `Start-All` makes Strata the default engine
+  and starts it (skipped if port 8081 already answers), then runs `Open-Agent`. `Close-All` runs
+  `Close-Agent`, then `Qwen4-Llama.ps1 -Mode Stop`. Neither adds a new network listener or a new
+  privilege. Both were tested from their own console windows: start-up took 69 s, everything
+  closed, and both exited with code 0.
+- **Open-Agent hang (fixed with that change).** `Open-Agent` read `opencode service start`
+  through a pipe. The background service inherits that pipe, so the script waited until the
+  service exited. Its output now goes to a temp file, read with `cmd /s /c` and correct quoting.
+- **Parsing.** All eight `.ps1` files parse without errors in PowerShell 5.1 and are ASCII-only.
 
 ## Notes on the benchmark numbers
 

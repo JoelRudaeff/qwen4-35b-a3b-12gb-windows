@@ -26,7 +26,12 @@ if (-not (Test-Up 'http://127.0.0.1:8081/health')) {
 }
 
 $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-$url = (& cmd.exe /d /c ('"' + $oc + '" service start < NUL 2>&1') | Out-String).Trim()
+# The background service inherits the output handles of whoever starts it; reading them through a
+# pipe would wait until the service exits, so its start-up output goes to a temp file instead.
+$tmp = Join-Path $env:TEMP ('opencode-start-{0}.txt' -f $PID)
+& cmd.exe /d /s /c ('""' + $oc + '" service start < NUL > "' + $tmp + '" 2>&1"')
+$url = ''
+if (Test-Path $tmp) { $url = (Get-Content $tmp -Raw | Out-String).Trim(); Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 Write-Host ('OpenCode service: {0}' -f $url)
 $pair = & cmd.exe /d /c ('"' + $oc + '" pair < NUL 2>&1') | Out-String
 $ErrorActionPreference = $prev

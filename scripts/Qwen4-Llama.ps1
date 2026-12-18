@@ -102,6 +102,8 @@ if ($ReasoningEffort -and (@('low', 'high', 'xhigh') -notcontains $ReasoningEffo
 }
 $script:IsWin = ([System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT)
 $script:Here = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+# The scripts live in <folder>\scripts; config, results, logs and llama.cpp stay in <folder>.
+if ((Split-Path -Leaf $script:Here) -ieq 'scripts') { $script:Here = Split-Path -Parent $script:Here }
 if (-not $LlamaDir) { $LlamaDir = Join-Path $script:Here 'llama.cpp' }
 $script:ServerExe = Join-Path $LlamaDir 'llama-server.exe'
 $script:ConfigPath = Join-Path $script:Here 'qwen4-llama-config.json'
@@ -311,7 +313,7 @@ function Get-ProcCommandLine([int]$ProcId) {
 
 function Send-ConsoleBreak([int]$ProcId) {
     $self = $PSCommandPath
-    if (-not $self) { $self = Join-Path $script:Here 'Qwen4-Llama.ps1' }
+    if (-not $self) { $self = Join-Path $script:Here 'scripts\Qwen4-Llama.ps1' }
     try {
         $argList = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $self), '-Mode', 'SendBreak', '-TargetPid', [string]$ProcId)
         $h = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WindowStyle Hidden -PassThru
