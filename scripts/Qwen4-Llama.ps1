@@ -299,7 +299,10 @@ function Find-Mmproj([string]$Model) {
 function ConvertTo-ArgString([string[]]$ArgList) {
     $parts = foreach ($a in $ArgList) {
         if ($a -eq '') { '""' }
-        elseif ($a -match '[\s"]') { '"' + ($a -replace '(\\*)"', '$1$1\"') + '"' }
+        # Windows argument rules: backslashes before a quote are doubled and the quote escaped,
+        # and a run of backslashes at the end is doubled too, so that it does not escape the
+        # closing quote ("D:\my cache\" would otherwise swallow the next argument).
+        elseif ($a -match '[\s"]') { '"' + (($a -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"' }
         else { $a }
     }
     return ($parts -join ' ')
@@ -685,9 +688,11 @@ function Set-DefaultEngine([string]$Engine) {
 function Invoke-Strata([string[]]$StrataArgs) {
     # strata.cmd is a batch file: run it through cmd, with the data folder on D:
     $env:STRATA_DATA_DIR = $script:StrataDataDir
-    $line = '"' + $script:StrataCmd + '" ' + (ConvertTo-ArgString $StrataArgs) + ' 2>&1'
+    # /s with the whole line in one more pair of quotes: cmd strips exactly the outer pair and keeps
+    # everything inside as written, also when an argument contains quotes.
+    $line = '""' + $script:StrataCmd + '" ' + (ConvertTo-ArgString $StrataArgs) + ' 2>&1"'
     $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    $out = & cmd.exe /d /c $line | Out-String
+    $out = & cmd.exe /d /s /c $line | Out-String
     $code = $LASTEXITCODE
     $ErrorActionPreference = $prev
     return [pscustomobject]@{ Code = $code; Text = $out }
@@ -698,13 +703,22 @@ function Test-StrataUp {
     return $h.Ok
 }
 
+$script:StrataStopTried = $false
+
 function Stop-StrataServer {
     if (-not (Test-Path $script:StrataCmd)) { return }
-    if (-not (Test-StrataUp)) { return }
-    Write-Log 'Stopping Strata...'
+    # A Strata that is still loading does not answer /health yet but already holds the GPU and RAM,
+    # so the first call in each run always asks Strata to stop. Later calls (every Tune / Optimize /
+    # Refine test starts a server) only do it when Strata answers or its port is taken.
+    $up = (Test-StrataUp) -or (Test-PortBusy $script:StrataPort)
+    if (-not $up -and $script:StrataStopTried) { return }
+    $script:StrataStopTried = $true
+    if ($up) { Write-Log 'Stopping Strata...' } else { Write-Log 'Making sure Strata is not still loading...' }
     $r = Invoke-Strata @('launch', '--stop', '--preset', $script:StrataPreset)
-    if ($r.Code -eq 0) { Write-Ok '  Strata stopped.' } else { Write-Warn2 ('  strata --stop: ' + $r.Text.Trim()) }
-    Start-Sleep -Seconds 3
+    if ($r.Code -eq 0) { if ($up) { Write-Ok '  Strata stopped.' } }
+    elseif ($up) { Write-Warn2 ('  strata --stop: ' + $r.Text.Trim()) }
+    else { Write-Log ('  strata --stop (nothing was running): ' + $r.Text.Trim()) }
+    if ($up -or $r.Code -eq 0) { Start-Sleep -Seconds 3 }
 }
 
 function Start-StrataServer {
@@ -775,14 +789,18 @@ function Write-ResultsFile {
 
 function Install-StartupShortcutFile {
     if (-not $script:IsWin) { return }
-    $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Qwen4 llama-server.lnk'
+    $startup = [Environment]::GetFolderPath('Startup')
+    $lnk = Join-Path $startup 'Qwen4.lnk'
+    # older versions named it after llama-server, though it starts the default engine
+    $old = Join-Path $startup 'Qwen4 llama-server.lnk'
+    if (Test-Path $old) { Remove-Item $old -Force -ErrorAction SilentlyContinue }
     $sh = New-Object -ComObject WScript.Shell
     $s = $sh.CreateShortcut($lnk)
     $s.TargetPath = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $s.Arguments = ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Mode Run' -f $PSCommandPath)
     $s.WorkingDirectory = $script:Here
     $s.WindowStyle = 7
-    $s.Description = 'Start the Qwen4 llama-server with the tuned settings'
+    $s.Description = 'Start Qwen4 with the default engine (Strata or llama.cpp) and the saved settings'
     $s.Save()
     Write-Ok ('Startup shortcut created: {0}' -f $lnk)
 }
@@ -793,6 +811,27 @@ function Stop-DockerRunner {
 }
 
 # ----------------------------------------------------------------------------- modes
+
+# Every final start (Run, and the end of Tune / Optimize / Refine) goes through here, so the
+# running server always matches the saved config: agent tools, API key and tools folder included.
+function Start-ConfiguredServer {
+    param([string[]]$ServerArgs, $Cfg)
+    $agentArgs = @(Get-AgentArgs $Cfg)
+    $wd = ''
+    $a = @($ServerArgs)
+    if ($agentArgs.Count -gt 0) { $wd = Get-ToolsDir $Cfg; $a = $a + $agentArgs }
+    $s = Start-LlamaServer -ServerArgs $a -TimeoutSec 900 -Visible -WorkDir $wd
+    $s | Add-Member -NotePropertyName AgentOn -NotePropertyValue ($agentArgs.Count -gt 0) -Force
+    $s | Add-Member -NotePropertyName WorkDir -NotePropertyValue $wd -Force
+    return $s
+}
+
+function Write-AgentHint($S) {
+    if (-not $S.AgentOn) { return }
+    Write-Ok ('Agent tools ON: the web chat can read/write files and run commands (working folder {0}).' -f $S.WorkDir)
+    Write-Host ('  API key required (chat page: Settings > API key; other apps: Authorization: Bearer <key>): {0}' -f $script:ApiKey) -ForegroundColor Yellow
+    Write-Host ('  Stored in {0}; delete that file to make a new key at the next start.' -f $script:ApiKeyFile)
+}
 
 function Invoke-Tune {
     Write-Step 'Preparing llama.cpp'
@@ -881,9 +920,10 @@ function Invoke-Tune {
     Write-ResultsFile -Best $best -Gpu $base -BaselineUsed $baselineUsed -Model $model
 
     Write-Step 'Starting the server with the winning config'
-    $s = Start-LlamaServer -ServerArgs $best.Args -TimeoutSec 900 -Visible
+    $s = Start-ConfiguredServer -ServerArgs $best.Args -Cfg (Read-TunedConfig)
     if (-not $s.Ok) { Write-Fail ('Server failed to start: ' + $s.Error); return 1 }
     $script:ServerProc = $null   # leave it running after this script exits
+    Write-AgentHint $s
     if ($InstallStartupShortcut) { Install-StartupShortcutFile }
     Write-Host ''
     Write-Host ('Ready. Chat UI: http://127.0.0.1:{0}   OpenAI API: http://127.0.0.1:{0}/v1   model: {1}' -f $Port, $Alias) -ForegroundColor Green
@@ -953,8 +993,8 @@ function Invoke-Optimize {
     $best = Get-Best
     if (-not $best) {
         Write-Fail 'No variant ran with enough headroom; keeping the old config.'
-        $s = Start-LlamaServer -ServerArgs $base -TimeoutSec 900 -Visible
-        if ($s.Ok) { $script:ServerProc = $null; Write-Ok 'Server restarted with the old config.' }
+        $s = Start-ConfiguredServer -ServerArgs $base -Cfg $cfg
+        if ($s.Ok) { $script:ServerProc = $null; Write-Ok 'Server restarted with the old config.'; Write-AgentHint $s }
         else { Write-Fail ('Server failed to start with the old config: ' + $s.Error) }
         return 1
     }
@@ -989,18 +1029,16 @@ function Invoke-Optimize {
     Write-ResultsFile -Best $best -Gpu $gpu0 -BaselineUsed $baselineUsed -Model $model -Title ('## Load-mode and SSD optimization ({0})' -f (Get-Date).ToString('yyyy-MM-dd HH:mm')) -Append
 
     Write-Step 'Starting the server with the optimized config'
-    $agentCfg = Read-TunedConfig
-    $agentArgs = @(Get-AgentArgs $agentCfg)
-    $wd = ''
-    if ($agentArgs.Count -gt 0) { $wd = Get-ToolsDir $agentCfg }
-    $s = Start-LlamaServer -ServerArgs (@($final) + $agentArgs) -TimeoutSec 900 -Visible -WorkDir $wd
+    $s = Start-ConfiguredServer -ServerArgs $final -Cfg (Read-TunedConfig)
     if (-not $s.Ok) {
+        # the saved config drops the prompt cache too, so the running server still matches it
         Write-Fail ('Server failed to start with the prompt cache: ' + $s.Error)
         Save-TunedConfig -Best $best -Model $model -Gpu $gpu0
-        $s = Start-LlamaServer -ServerArgs @($best.Args) -TimeoutSec 900 -Visible
+        $s = Start-ConfiguredServer -ServerArgs @($best.Args) -Cfg (Read-TunedConfig)
         if (-not $s.Ok) { Write-Fail ('Server failed to start: ' + $s.Error); return 1 }
     }
     $script:ServerProc = $null
+    Write-AgentHint $s
     Write-Host ''
     Write-Host ('Ready on http://127.0.0.1:{0} ({1} tok/s generation in the benchmark)' -f $Port, $best.TG) -ForegroundColor Green
     return 0
@@ -1025,22 +1063,15 @@ function Invoke-Run {
     }
     if (-not $script:Bound.ContainsKey('Port') -and $cfg.port) { $script:PortFromCfg = [int]$cfg.port; Set-Variable -Name Port -Value ([int]$cfg.port) -Scope Script }
     Stop-DockerRunner
-    $agentArgs = @(Get-AgentArgs $cfg)
-    $wd = ''
-    if ($agentArgs.Count -gt 0) { $wd = Get-ToolsDir $cfg; $argsList = @($argsList) + $agentArgs }
     Write-Step 'Starting llama-server with the tuned config'
-    $s = Start-LlamaServer -ServerArgs $argsList -TimeoutSec 900 -Visible -WorkDir $wd
+    $s = Start-ConfiguredServer -ServerArgs $argsList -Cfg $cfg
     if (-not $s.Ok) { Write-Fail ('Server failed to start: ' + $s.Error); return 1 }
     $script:ServerProc = $null
     $gpu = Get-GpuInfo
     $vr = ''
     if ($gpu) { $vr = (' | VRAM {0}/{1} MiB' -f $gpu.UsedMiB, $gpu.TotalMiB) }
     Write-Ok ('Qwen4 ready in {0}s on http://127.0.0.1:{1}{2}' -f $s.LoadSec, $Port, $vr)
-    if ($agentArgs.Count -gt 0) {
-        Write-Ok ('Agent tools ON: the web chat can read/write files and run commands (working folder {0}).' -f $wd)
-        Write-Host ('  API key required (chat page: Settings > API key; other apps: Authorization: Bearer <key>): {0}' -f $script:ApiKey) -ForegroundColor Yellow
-        Write-Host ('  Stored in {0}; delete that file to make a new key at the next start.' -f $script:ApiKeyFile)
-    }
+    Write-AgentHint $s
     if ($InstallStartupShortcut) { Install-StartupShortcutFile }
     return 0
 }
@@ -1102,7 +1133,10 @@ function Invoke-Refine {
         Write-Fail ('The saved config does not run: {0}' -f $b1.Error)
         return (Invoke-Run)
     }
-    # Never accept a candidate that leaves less VRAM free than the current config does.
+    # VRAM rule: a candidate needs -VramMarginMiB (500 MiB) free, the same as in Tune. Only when
+    # the current config itself leaves less than that (other programs use VRAM too) is the floor
+    # lowered to what the current config leaves, minus 64 MiB of measuring noise, so a candidate
+    # can still win. It is never stricter than the margin.
     $script:VramFloor = [Math]::Min($VramMarginMiB, $b1.VramFree - 64)
     if ($b1.VramFree -lt $VramMarginMiB) {
         Write-Warn2 ('Only {0} MiB VRAM free with the current config (other programs use VRAM too). Candidates may not use more than that.' -f $b1.VramFree)
@@ -1133,6 +1167,8 @@ function Invoke-Refine {
         [void](& $test $c.G $c.N $c.C $c.U $c.M $c.X)
     }
     $b2 = & $test 'base' $n $cache $ub $mtp @()
+    # the second baseline is the current config measured again (for the noise estimate), so it is
+    # always allowed, even if VRAM use moved a little between the two runs
     if ($b2.Ok) { $b2.Eligible = $true }
 
     $bases = @($script:Results | Where-Object { $_.Group -eq 'base' -and $_.Ok })
@@ -1225,6 +1261,11 @@ function Show-Status {
 
 # ----------------------------------------------------------------------------- main
 
+# Use the port saved in the config for every mode (Status, Stop, Optimize, ...), unless -Port is given.
+if (-not $script:Bound.ContainsKey('Port')) {
+    $cfgPort = Read-TunedConfig
+    if ($cfgPort -and (Get-Prop $cfgPort 'port')) { $Port = [int](Get-Prop $cfgPort 'port') }
+}
 Write-Log ('Qwen4-Llama {0} | ctx {1} | port {2}' -f $Mode, $ContextSize, $Port) 'White'
 $code = 1
 try {

@@ -3,22 +3,30 @@
     Give Windows a fixed 32 GB page file on D: (NVMe SSD) so Strata can keep ~14 GB of Qwen4's
     experts in locked RAM without running out of commit memory (81 tok/s instead of ~59).
     C: keeps its own system-managed page file.
-      Set-PageFile.ps1          apply (asks for administrator rights), check D:, and try to
-                                switch the D: page file on right away (no reboot needed if it works)
+      Set-PageFile.ps1          apply (asks for administrator rights), check the drive, and try to
+                                switch its page file on right away (no reboot needed if it works)
       Set-PageFile.ps1 -Undo    back to Windows' default (system-managed page file on C: only)
+      -Drive E                  use another drive than D:
+      -SizeMiB 16384            another size (default 32768)
       -NoPause                  do not wait for Enter at the end
+    Works in Windows PowerShell 5.1 and PowerShell 7 (CIM cmdlets only).
     Everything shown is also written to Set-PageFile.log next to this script.
 #>
-param([switch]$Undo, [int]$SizeMiB = 32768, [switch]$NoPause)
+param([switch]$Undo, [int]$SizeMiB = 32768, [switch]$NoPause, [ValidatePattern('^[A-Za-z]:?$')][string]$Drive = 'D')
 $ErrorActionPreference = 'Stop'
+$Drive = $Drive.TrimEnd(':').ToUpperInvariant()
+$pfPath = '{0}:\pagefile.sys' -f $Drive
 
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $admin) {
     # re-run this script elevated (Windows shows its UAC prompt)
-    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-SizeMiB', [string]$SizeMiB)
+    # with the same PowerShell that runs now (powershell.exe or pwsh.exe)
+    $a = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"{0}"' -f $PSCommandPath), '-SizeMiB', [string]$SizeMiB, '-Drive', $Drive)
     if ($Undo) { $a += '-Undo' }
     if ($NoPause) { $a += '-NoPause' }
-    try { $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $a -Verb RunAs -Wait -PassThru; exit $p.ExitCode }
+    $exe = (Get-Process -Id $PID).Path
+    if (-not $exe) { $exe = 'powershell.exe' }
+    try { $p = Start-Process -FilePath $exe -ArgumentList $a -Verb RunAs -Wait -PassThru; exit $p.ExitCode }
     catch { Write-Host 'Administrator permission was not given; nothing was changed.' -ForegroundColor Yellow; exit 1 }
 }
 
@@ -40,12 +48,22 @@ function Show-State {
     Write-Host ('  Commit limit: {0:N1} GiB' -f ($os.TotalVirtualMemorySize / 1MB))
 }
 
+function Get-PageFileSetting([string]$Name) {
+    return @(Get-CimInstance -ClassName Win32_PageFileSetting | Where-Object { $_.Name -ieq $Name })
+}
+
 function Set-PageFileSetting([string]$Name, [uint32]$Initial, [uint32]$Maximum) {
-    $pf = Get-WmiObject -Class Win32_PageFileSetting | Where-Object { $_.Name -ieq $Name }
-    if (-not $pf) { $pf = Set-WmiInstance -Class Win32_PageFileSetting -Arguments @{ Name = $Name } }
-    $pf.InitialSize = $Initial
-    $pf.MaximumSize = $Maximum
-    [void]$pf.Put()
+    if ((Get-PageFileSetting $Name).Count -eq 0) {
+        [void](New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = $Name })
+    }
+    foreach ($pf in (Get-PageFileSetting $Name)) {
+        Set-CimInstance -InputObject $pf -Property @{ InitialSize = $Initial; MaximumSize = $Maximum }
+    }
+}
+
+function Set-AutomaticPageFile([bool]$On) {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem
+    Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $On }
 }
 
 function Invoke-Check([string]$Title, [scriptblock]$Block) {
@@ -55,18 +73,19 @@ function Invoke-Check([string]$Title, [scriptblock]$Block) {
 
 function Show-Diagnosis {
     Write-Host ''
-    Write-Host '=== Why was D:\pagefile.sys not created at boot? (admin checks) ===' -ForegroundColor Cyan
-    Invoke-Check 'BitLocker status of D:' { manage-bde -status D: }
-    Invoke-Check 'NTFS dirty bit on D:' { fsutil dirty query D: }
-    Invoke-Check 'NTFS info of D:' { fsutil fsinfo ntfsinfo D: }
-    Invoke-Check 'File system filter drivers attached to D:' { fltmc instances -v D: }
-    Invoke-Check 'Existing page file on D: (hidden/system files)' { Get-ChildItem -Path 'D:\' -Force -Filter 'pagefile.sys' -ErrorAction SilentlyContinue | Format-Table Name, Length, LastWriteTime -AutoSize }
+    $d = '{0}:' -f $Drive
+    Write-Host ('=== Why was {0} not created at boot? (admin checks) ===' -f $pfPath) -ForegroundColor Cyan
+    Invoke-Check ('BitLocker status of {0}' -f $d) { manage-bde -status $d }
+    Invoke-Check ('NTFS dirty bit on {0}' -f $d) { fsutil dirty query $d }
+    Invoke-Check ('NTFS info of {0}' -f $d) { fsutil fsinfo ntfsinfo $d }
+    Invoke-Check ('File system filter drivers attached to {0}' -f $d) { fltmc instances -v $d }
+    Invoke-Check ('Existing page file on {0} (hidden/system files)' -f $d) { Get-ChildItem -Path ($d + '\') -Force -Filter 'pagefile.sys' -ErrorAction SilentlyContinue | Format-Table Name, Length, LastWriteTime -AutoSize }
     Invoke-Check 'Page-file related events in the System log (last 2 days)' {
         Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddDays(-2) } -ErrorAction SilentlyContinue |
             Where-Object { $_.Message -match 'paging file|pagefile|page file|virtual memory' } |
             Select-Object -First 20 | Format-List TimeCreated, Id, ProviderName, Message
     }
-    Invoke-Check 'Boot-time disk/volume events for D: (volmgr, Ntfs, disk, stornvme; last 2 days)' {
+    Invoke-Check ('Boot-time disk/volume events (volmgr, Ntfs, disk, stornvme; last 2 days)') {
         Get-WinEvent -FilterHashtable @{ LogName = 'System'; StartTime = (Get-Date).AddDays(-2); Level = 1, 2, 3 } -ErrorAction SilentlyContinue |
             Where-Object { $_.ProviderName -match 'volmgr|Ntfs|disk|stornvme|partmgr|volsnap|BitLocker|FVE' } |
             Select-Object -First 20 | Format-List TimeCreated, Id, ProviderName, Message
@@ -74,7 +93,7 @@ function Show-Diagnosis {
 }
 
 # Create the page file now through the same kernel call Windows uses at boot.
-# The NTSTATUS it returns says exactly why Windows refuses D:, if it does.
+# The NTSTATUS it returns says exactly why Windows refuses the drive, if it does.
 $pinvoke = @'
 using System;
 using System.Runtime.InteropServices;
@@ -99,14 +118,14 @@ public static class PageFileNative {
 
 function Enable-PageFileNow([int]$MiB) {
     Write-Host ''
-    Write-Host '=== Switching D:\pagefile.sys on now (no reboot) ===' -ForegroundColor Cyan
-    if (@(Get-CimInstance Win32_PageFileUsage | Where-Object { $_.Name -ieq 'D:\pagefile.sys' }).Count -gt 0) {
-        Write-Host '  D:\pagefile.sys is already active.'
+    Write-Host ('=== Switching {0} on now (no reboot) ===' -f $pfPath) -ForegroundColor Cyan
+    if (@(Get-CimInstance Win32_PageFileUsage | Where-Object { $_.Name -ieq $pfPath }).Count -gt 0) {
+        Write-Host ('  {0} is already active.' -f $pfPath)
         return
     }
-    Add-Type -TypeDefinition $pinvoke
+    if (-not ('PageFileNative' -as [type])) { Add-Type -TypeDefinition $pinvoke }
     $bytes = [long]$MiB * 1MB
-    $st = [PageFileNative]::Create('\??\D:\pagefile.sys', $bytes, $bytes)
+    $st = [PageFileNative]::Create(('\??\' + $pfPath), $bytes, $bytes)
     $hex = '0x{0:X8}' -f $st
     $known = @{
         '0x00000000' = 'success'
@@ -124,7 +143,7 @@ function Enable-PageFileNow([int]$MiB) {
     }
     $name = if ($known.ContainsKey($hex)) { $known[$hex] } else { 'see ntstatus.h' }
     Write-Host ('  NtCreatePagingFile result: {0} ({1})' -f $hex, $name)
-    if ($st -eq 0) { Write-Host '  D:\pagefile.sys is active now; no reboot needed for it.' -ForegroundColor Green }
+    if ($st -eq 0) { Write-Host ('  {0} is active now; no reboot needed for it.' -f $pfPath) -ForegroundColor Green }
     else { Write-Host '  Windows refused to create it; the code above is the reason.' -ForegroundColor Yellow }
 }
 
@@ -133,19 +152,20 @@ try {
     Write-Host ('Set-PageFile.ps1, {0}, admin={1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $admin)
     Write-Host 'Before:'
     Show-State
-    $cs = Get-WmiObject -Class Win32_ComputerSystem -EnableAllPrivileges
     if ($Undo) {
-        foreach ($pf in @(Get-WmiObject -Class Win32_PageFileSetting | Where-Object { $_.Name -ieq 'D:\pagefile.sys' })) { [void]$pf.Delete() }
-        $cs.AutomaticManagedPagefile = $true
-        [void]$cs.Put()
+        if ($Drive -ne 'C') { foreach ($pf in (Get-PageFileSetting $pfPath)) { Remove-CimInstance -InputObject $pf } }
+        else { Set-PageFileSetting 'C:\pagefile.sys' 0 0 }
+        Set-AutomaticPageFile $true
     }
     else {
-        $free = [int]((Get-PSDrive -Name D).Free / 1MB)
-        if ($free -lt $SizeMiB + 10240) { throw ('D: has only {0} MB free; need {1} MB plus 10 GB to spare.' -f $free, $SizeMiB) }
-        $cs.AutomaticManagedPagefile = $false
-        [void]$cs.Put()
-        Set-PageFileSetting 'C:\pagefile.sys' 0 0               # C: stays system-managed
-        Set-PageFileSetting 'D:\pagefile.sys' $SizeMiB $SizeMiB   # fixed size on the NVMe D:
+        $free = [long]((Get-PSDrive -Name $Drive).Free / 1MB)
+        # a page file that is already there will be reused, so its space counts as free (re-runs)
+        $existing = Get-Item -LiteralPath $pfPath -Force -ErrorAction SilentlyContinue
+        if ($existing) { $free += [long]($existing.Length / 1MB) }
+        if ($free -lt $SizeMiB + 10240) { throw ('{0}: has only {1} MB free (counting an existing page file); need {2} MB plus 10 GB to spare.' -f $Drive, $free, $SizeMiB) }
+        Set-AutomaticPageFile $false
+        if ($Drive -ne 'C') { Set-PageFileSetting 'C:\pagefile.sys' 0 0 }   # C: stays system-managed
+        Set-PageFileSetting $pfPath $SizeMiB $SizeMiB                      # fixed size on the chosen drive
         Show-Diagnosis
         try { Enable-PageFileNow $SizeMiB } catch { Write-Host ('  Live switch-on failed: ' + $_.Exception.Message) -ForegroundColor Yellow }
     }

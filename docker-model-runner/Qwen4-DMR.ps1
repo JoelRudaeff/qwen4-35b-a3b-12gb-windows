@@ -614,9 +614,21 @@ function Install-StartupShortcutFile {
     Write-Ok ("Startup shortcut created: {0}" -f $lnk)
 }
 
+# Reset removes LLAMA_SERVER_VERSION only if this script set it: the value it wrote is recorded here.
+$script:PinMarker = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'qwen4\dmr-pinned-version.txt' } else { Join-Path $script:Here 'dmr-pinned-version.txt' })
+
 function Set-PinnedVersion([string]$Version) {
     if (-not $script:IsWin -or -not $Version) { return }
+    $before = [Environment]::GetEnvironmentVariable('LLAMA_SERVER_VERSION', 'User')
+    # if the user had set it themselves (and there is no marker from an earlier run), leave it alone
+    if ($before -and $before -ne $Version -and -not (Test-Path $script:PinMarker)) {
+        Write-Warn2 ("LLAMA_SERVER_VERSION is already set to {0} (not by this script); leaving it as it is." -f $before)
+        return
+    }
     [Environment]::SetEnvironmentVariable('LLAMA_SERVER_VERSION', $Version, 'User')
+    $dir = Split-Path -Parent $script:PinMarker
+    if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    [System.IO.File]::WriteAllText($script:PinMarker, $Version, (New-Object System.Text.UTF8Encoding -ArgumentList $false))
     Write-Ok ("Set user environment variable LLAMA_SERVER_VERSION={0} (takes effect when Docker Desktop restarts)." -f $Version)
 }
 
@@ -812,10 +824,15 @@ function Invoke-Reset {
     if ($script:IsWin) {
         $lnk = Join-Path ([Environment]::GetFolderPath('Startup')) 'Qwen4 - Docker Model Runner.lnk'
         if (Test-Path $lnk) { Remove-Item $lnk -Force; Write-Ok 'Removed the startup shortcut.' }
-        if ([Environment]::GetEnvironmentVariable('LLAMA_SERVER_VERSION', 'User')) {
+        $cur = [Environment]::GetEnvironmentVariable('LLAMA_SERVER_VERSION', 'User')
+        $mine = ''
+        if (Test-Path $script:PinMarker) { $mine = ([System.IO.File]::ReadAllText($script:PinMarker)).Trim() }
+        if ($cur -and $mine -and $cur -eq $mine) {
             [Environment]::SetEnvironmentVariable('LLAMA_SERVER_VERSION', $null, 'User')
             Write-Ok 'Removed the LLAMA_SERVER_VERSION user variable.'
         }
+        elseif ($cur) { Write-Log ("LLAMA_SERVER_VERSION={0} was not set by this script (or was changed since); leaving it." -f $cur) }
+        if (Test-Path $script:PinMarker) { Remove-Item $script:PinMarker -Force -ErrorAction SilentlyContinue }
     }
     Write-Log 'Restart Docker Desktop to return to its bundled llama.cpp build.'
     return 0

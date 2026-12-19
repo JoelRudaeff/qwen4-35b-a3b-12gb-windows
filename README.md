@@ -47,7 +47,7 @@ allows the flags Docker blocks, such as the GPU expert cache.
 | `scripts\Start-Llama.cmd` | Make **llama.cpp** the default engine again and start it, port 8080 (web chat with agent tools) |
 | `scripts\Open-Agent.cmd` | **Agent web page on Strata**: starts Strata if needed, starts OpenCode (127.0.0.1 only) and opens a one-time sign-in link in your browser |
 | `scripts\Close-Agent.cmd` | Closes the agent web page: stops OpenCode's background service (the model keeps running; `scripts\Stop-Qwen4.cmd` stops that) |
-| `scripts\Set-PageFile.cmd` | Fixed 32 GB page file on D: (asks for admin; reboot after). `scripts\Set-PageFile.cmd -Undo` reverts |
+| `scripts\Set-PageFile.cmd` | Fixed 32 GB page file on D: (asks for admin; reboot after). `-Drive E` picks another drive, `-Undo` reverts |
 | `scripts\Bench-OpenAI.ps1` | Benchmarks any OpenAI-compatible server the same way: `-Port 8080` (llama.cpp) or `-Port 8081` (Strata) |
 | `scripts\Install-Strata.cmd` | Installs the Strata Terminal to `D:\Strata` (already done) |
 | `scripts\Qwen4-Llama.ps1` | The script behind the .cmd files |

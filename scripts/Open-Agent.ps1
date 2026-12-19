@@ -17,10 +17,24 @@ function Test-Up([string]$Url) {
 }
 
 if (-not (Test-Up 'http://127.0.0.1:8081/health')) {
-    Write-Host 'Strata is not running; starting the default Qwen4 engine...' -ForegroundColor Cyan
+    # OpenCode is set up for Strata. If llama.cpp is the default engine, -Mode Run would load it
+    # (15-60 s) and still leave Strata down, so stop here and say how to switch.
+    $engine = 'llama'
+    $cfgPath = Join-Path (Split-Path -Parent $here) 'qwen4-llama-config.json'
+    if (-not (Test-Path $cfgPath)) { $cfgPath = Join-Path $here 'qwen4-llama-config.json' }
+    try {
+        $cfg = Get-Content -Path $cfgPath -Raw -ErrorAction Stop | ConvertFrom-Json
+        if ([string]$cfg.defaultEngine -eq 'strata') { $engine = 'strata' }
+    } catch { }
+    if ($engine -ne 'strata') {
+        Write-Host 'Strata is not running, and the default engine is llama.cpp. OpenCode needs Strata.' -ForegroundColor Red
+        Write-Host 'Run scripts\Start-Strata.cmd (makes Strata the default and starts it), or Start-All.cmd, then try again.' -ForegroundColor Yellow
+        exit 1
+    }
+    Write-Host 'Strata is not running; starting it...' -ForegroundColor Cyan
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $here 'Qwen4-Llama.ps1') -Mode Run
     if (-not (Test-Up 'http://127.0.0.1:8081/health')) {
-        Write-Host 'Strata did not come up on port 8081. (Is llama.cpp the default engine? OpenCode is set up for Strata.)' -ForegroundColor Red
+        Write-Host 'Strata did not come up on port 8081. See qwen4-llama.log.' -ForegroundColor Red
         exit 1
     }
 }
@@ -33,7 +47,7 @@ $tmp = Join-Path $env:TEMP ('opencode-start-{0}.txt' -f $PID)
 $url = ''
 if (Test-Path $tmp) { $url = (Get-Content $tmp -Raw | Out-String).Trim(); Remove-Item $tmp -Force -ErrorAction SilentlyContinue }
 Write-Host ('OpenCode service: {0}' -f $url)
-$pair = & cmd.exe /d /c ('"' + $oc + '" pair < NUL 2>&1') | Out-String
+$pair = & cmd.exe /d /s /c ('""' + $oc + '" pair < NUL 2>&1"') | Out-String
 $ErrorActionPreference = $prev
 $m = [regex]::Match($pair, 'http://127\.0\.0\.1:\d+/auth/connect/\S+')
 if (-not $m.Success) { Write-Host $pair; Write-Host 'Could not get a sign-in link.' -ForegroundColor Red; exit 1 }

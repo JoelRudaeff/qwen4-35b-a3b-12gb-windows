@@ -11,16 +11,16 @@ $oc = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages') -R
 if (-not $oc) { Write-Host 'OpenCode is not installed; nothing to close.' -ForegroundColor Yellow; exit 0 }
 
 $prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-$status = (& cmd.exe /d /c ('"' + $oc + '" service status < NUL 2>&1') | Out-String).Trim()
+$status = (& cmd.exe /d /s /c ('""' + $oc + '" service status < NUL 2>&1"') | Out-String).Trim()
 if ($status -notmatch 'http://127\.0\.0\.1:\d+') {
     Write-Host 'The OpenCode service is not running.' -ForegroundColor Green
 }
 else {
     Write-Host ('Stopping the OpenCode service ({0})...' -f $status)
-    $out = (& cmd.exe /d /c ('"' + $oc + '" service stop < NUL 2>&1') | Out-String).Trim()
+    $out = (& cmd.exe /d /s /c ('""' + $oc + '" service stop < NUL 2>&1"') | Out-String).Trim()
     if ($out) { Write-Host $out }
     Start-Sleep -Seconds 2
-    $after = (& cmd.exe /d /c ('"' + $oc + '" service status < NUL 2>&1') | Out-String).Trim()
+    $after = (& cmd.exe /d /s /c ('""' + $oc + '" service status < NUL 2>&1"') | Out-String).Trim()
     if ($after -match 'http://127\.0\.0\.1:\d+') { Write-Host ('OpenCode service still running: {0}' -f $after) -ForegroundColor Red; $ErrorActionPreference = $prev; exit 1 }
     Write-Host 'OpenCode service stopped. The agent web page no longer works until Open-Agent.cmd is run again.' -ForegroundColor Green
 }
